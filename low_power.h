@@ -43,15 +43,17 @@ typedef struct {
 void low_power_init_rtc_on_xosc(void);
 
 /**
- * Cleanly tear down AP mode, deinitialize the CYW43 driver (driving WL_REG_ON /
- * GP23 low, cutting CYW43439 power to ~15 uA and letting Pico W's RT6154A SMPS
- * drop into PFM mode), and pull all gSPI lines (GP24, GP25 WL_CS, GP29) low.
+ * Cleanly tear down AP mode (if active), deinitialize the CYW43 driver (if
+ * initialized, driving WL_REG_ON / GP23 low, cutting CYW43439 power to ~15 uA
+ * and letting Pico W's RT6154A SMPS drop into PFM mode), and pull all gSPI
+ * lines (GP24, GP25 WL_CS, GP29) low. Safe and idempotent even if
+ * cyw43_arch_init_with_country() failed.
  */
 void low_power_cyw43_hard_off(void);
 
 /**
  * Safely sample the onboard BOOTSEL button (wired to QSPI_SS_N) from SRAM with
- * interrupts briefly masked (~2 us). Returns true if currently pressed.
+ * interrupts briefly masked (~4.2 us @ 125 MHz). Returns true if currently pressed.
  */
 bool low_power_bootsel_pressed(void);
 
@@ -70,8 +72,9 @@ bool low_power_sleep_ms_or_bootsel(uint32_t duration_ms);
 
 /**
  * Enter RP2040 RTC-timed deep sleep (`XOSC` off, `PLLs` off, `0.90V` core,
- * `228 KB` memory gated) for up to `total_seconds`, while also arming QSPI_SS
- * (`BOOTSEL`) via IO_IRQ_QSPI for instant wake on button press.
+ * `212 KB` hard power-gated + `16 KB` XIP cache powered down = `228 KB` total)
+ * for up to `total_seconds`, while also arming QSPI_SS (`BOOTSEL`) via
+ * IO_IRQ_QSPI for instant wake on button press.
  *
  * Returns true if woken early by a BOOTSEL button press, or false if the full
  * RTC sleep duration completed normally.
@@ -85,10 +88,23 @@ bool low_power_deep_sleep_seconds(uint32_t total_seconds);
 
 /**
  * Enter true zero-clock RP2040 DORMANT mode (`PLLs` off, `XOSC` off, AND `ROSC`
- * paused at 0 Hz, `0.90V` core, `228 KB` memory gated) until the onboard
- * BOOTSEL button (`QSPI_SS` level-low dormant wake) is pressed!
+ * paused at 0 Hz, `0.90V` core, `212 KB` hard power-gated + `16 KB` XIP cache
+ * powered down = `228 KB` total) until the onboard BOOTSEL button (`QSPI_SS`
+ * level-low dormant wake) is pressed!
  */
 void low_power_dormant_until_bootsel(bool reconnect_usb_on_wake);
+
+/**
+ * Clear captured pre-sleep register snapshots so subsequent cycles only report
+ * sleep / dormant states that actually occurred since the previous cycle.
+ */
+void low_power_clear_audit(void);
+
+/**
+ * Clear only the on-air deep-sleep / dormant register snapshot (e.g. before
+ * entering an off-air WIFI_OFF dormant period).
+ */
+void low_power_clear_on_air_audit(void);
 
 /**
  * Print a human-readable verification report of the hardware registers captured

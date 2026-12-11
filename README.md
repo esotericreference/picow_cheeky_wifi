@@ -11,7 +11,7 @@ A Rotating Broadcast of Silly SSIDs that Appear and Disappear — engineered for
 Every single wake looks like a completely different access point:
 
 - **32-SSID Non-Repeating Shuffled Deck:** Fisher-Yates shuffle across 32 cheeky SSIDs (`"The LAN Before Time"`, `"FBI Surveillance Van #42"`, `"Get Off My LAN"`, `"Tyrell Corp Voight-Kampff"`, `"New England Clam Router"`, etc.), with boundary de-duplication so back-to-back deck reshuffles never repeat the same name twice.
-- **Randomized BSSID on Every Wake:** Built with `CYW43_USE_OTP_MAC=0`, the firmware generates a fresh cryptographically random 48-bit **Locally Administered Unicast MAC** (`byte[0] = (rand & 0xFC) | 0x02` via `pico_rand`) prior to `cyw43_arch_enable_ap_mode()`, preventing Wi-Fi scanners from correlating consecutive wakes to one hardware MAC.
+- **Randomized BSSID on Every Wake:** Built with `CYW43_USE_OTP_MAC=0` and a wrapped `cyw43_hal_get_mac()`, the firmware generates a fresh hardware-entropy-seeded random 48-bit **Locally Administered Unicast MAC** (`byte[0] = (rand & 0xFC) | 0x02` via `pico_rand`) on every wake, preventing Wi-Fi scanners from correlating consecutive wakes to one hardware MAC.
 - **Shuffled 2.4 GHz Center Channel (`1–11`):** Fisher-Yates channel deck across all 11 legal US 2.4 GHz channels (`2412–2462 MHz`), guaranteeing consecutive broadcasts never share the same channel.
 - **Per-Wake Random 20-Character WPA2-AES Passphrase:** Advertises genuine `WPA2-AES-PSK` RSN beacons without letting curious devices associate, while linking against `pico_cyw43_arch_none` (zero `lwIP` TCP/IP or DHCP overhead).
 
@@ -34,7 +34,7 @@ After waiting for button release (so your finger is off the button and not cover
 
 Because `BOOTSEL` pulls the flash chip-select line (`QSPI_SS`) low through a `1 kΩ` resistor against Pico W's external `10 kΩ` pull-up (`R1`), touching `QSPI_SS` from flash-resident code would crash XIP instruction fetches. `low_power.c` handles all three power states safely from non-striped **`SRAM0`**:
 
-1. **Awake / USB Service Window (`sample_bootsel_sram`):** Masks interrupts for `~2 µs`, overrides `QSPI_SS` output enable to `DISABLE` (`io_qspi_hw->io[1].ctrl`), reads bit `1` of `sio_hw->gpio_hi_in`, and restores `OEOVER = NORMAL` before returning to XIP flash.
+1. **Awake / USB Service Window (`sample_bootsel_sram`):** Masks interrupts for `~4.2 µs` at `125 MHz`, overrides `QSPI_SS` output enable to `DISABLE` (`io_qspi_hw->io[1].ctrl`), reads bit `1` of `sio_hw->gpio_hi_in`, and restores `OEOVER = NORMAL` before returning to XIP flash.
 2. **Timed `90 min` RTC Deep Sleep (`deep_sleep_wfi_sram`):** While XIP cache is powered down and no flash fetches can occur, floats `QSPI_SS` onto its `10 kΩ` pull-up (keeping the W25Q16JV flash deselected at `3.3 V`) and arms combinational `IO_QSPI_PROC0_INTE_GPIO_QSPI_SS_LEVEL_LOW_BITS` (`IO_IRQ_QSPI`, IRQ #14) alongside `RTC_IRQ` so pressing `BOOTSEL` wakes `__wfi()` immediately.
 3. **Zero-Clock `0 Hz` `DORMANT` (`dormant_until_bootsel_sram`):** Arms asynchronous `IO_QSPI_DORMANT_WAKE` on `QSPI_SS` level-low and writes `ROSC_DORMANT`, stopping every clock on the chip until `BOOTSEL` pulls `QSPI_SS` low.
 
@@ -48,13 +48,13 @@ Standard RP2040 `sleep_ms()` idling draws `~15–25 mA`. To push average battery
    - Deinitializes the driver and drives `WL_REG_ON` (`GP23`), `GP24`, `WL_CS` (`GP25`), and `GP29` low with pulls disabled.
    - `GP23 = 0` cuts `CYW43439` draw to `~15 µA` and releases `WL_GPIO1`, letting Pico W's onboard **Richtek RT6154A** buck-boost SMPS automatically enter **PFM power-save mode** (`~40 µA` quiescent).
    - `GP25 = 0` eliminates `3.3 V` back-feeding into `gSPI_CS` *and* turns off Pico W's `Q1` FET, disconnecting the `300 kΩ` `VSYS` ADC divider.
-2. **`228 KB` Memory Power-Gating (`blocked_ram`):**
-   - Built with `PICO_USE_BLOCKED_RAM=1` (`pico_set_binary_type(... blocked_ram)`), packing all `~13 KB` of `.data`/`.bss`/heap into `SRAM0` (`0x21000000`) and stack into `SRAM5`.
-   - During sleep, `SRAM1..4` (`196 KB`), `BootROM` (`16 KB`), and the `16 KB` `XIP` cache SRAM are hard power-gated (`SYSCFG_MEMPOWERDOWN = 0x9e`, `XIP_CTRL_POWER_DOWN = 1`).
+2. **`228 KB` Memory Power-Down (`212 KB` Hard Power-Gated + `16 KB` XIP Cache Powered Down):**
+   - Built with `PICO_USE_BLOCKED_RAM=1` (`pico_set_binary_type(... blocked_ram)`), packing all `~13 KB` of `.data`/`.bss`/heap into `SRAM0` (`0x21000000`) and dedicating the `4 KB` `SRAM5` (`SCRATCH_Y`) bank to Core 0's stack with a hardware Cortex-M0+ MPU stack guard (`PICO_USE_STACK_GUARDS=1`).
+   - During sleep, `212 KB` (`SRAM1..4` `196 KB` + `BootROM` `16 KB`) are hard power-gated (`SYSCFG_MEMPOWERDOWN = 0x9e`) while the `16 KB` `XIP` cache SRAM is placed in state-retaining power-down (`XIP_CTRL_POWER_DOWN = 1`).
 3. **Both PLLs Off (`PLL_SYS` & `PLL_USB`):**
    - `VCO`, `PD`, and `POSTDIV` powered down (`pwr = 0x2d`).
 4. **Core Undervolting (`1.10 V → 0.90 V`) with `BOD` Coordination:**
-   - Lowers the RP2040 Brown-Out Detector threshold from `0x9` (`0.860 V`) to `0x6` (`0.731 V`) before dropping `VREG` to `0.90 V`, waiting `~2 ms` for Pico W's `1.1 µF` `DVDD` capacitor to discharge cleanly to steady-state `0.90 V`.
+   - Lowers the RP2040 Brown-Out Detector threshold from `0x9` (`0.860 V`) to `0x6` (`0.731 V`) before dropping `VREG` to `0.90 V`, waiting `~5 ms` (at `1 MHz` `clk_sys`) plus `VREG_ROK` for Pico W's `1.1 µF` `DVDD` capacitor to discharge cleanly to steady-state `0.90 V`.
 5. **External `12 MHz` Crystal (`XOSC`) Off via `FC0`-Calibrated `ROSC → RTC`:**
    - Because `ROSC` frequency varies with voltage and temperature, `deep_sleep_wfi_sram()` uses RP2040's internal hardware frequency counter (`CLOCKS_FC0`) against `4,000 kHz` (`XOSC / 3`) *after* `DVDD` settles at `0.90 V` to measure the 8-stage `LOW`-drive `ROSC / 32` (`~1.36 MHz`).
    - Computes the `24.8` fractional `CLOCKS_CLK_RTC_DIV` (`16,384 Hz`) using pure shift arithmetic (`(fc_res * 125 + 128) >> 8` — zero BootROM division calls while ROM is off), switches `clk_rtc` and `clk_ref` onto `ROSC`, and powers down `XOSC` (`XOSC_CTRL_ENABLE = DISABLE`).
@@ -70,7 +70,7 @@ Standard RP2040 `sleep_ms()` idling draws `~15–25 mA`. To push average battery
 
 | Phase | Duration | Typical Current @ `3.7 V VSYS` | Contribution to Average |
 | :--- | :--- | :--- | :--- |
-| **Off-Air Deep Sleep** (`CYW43` off, `XOSC` off, `PLLs` off, `0.90 V`, `228 KB` gated) | `~5,400 s` (`99.45%`) | `~0.56 mA` | `0.557 mA` |
+| **Off-Air Deep Sleep** (`CYW43` off, `XOSC` off, `PLLs` off, `0.90 V`, `212 KB` gated + `16 KB` XIP PD) | `~5,400 s` (`99.45%`) | `~0.56 mA` | `0.557 mA` |
 | **On-Air Broadcast** (`CYW43` AP beaconing + RP2040 `XOSC`-off `0.90 V` deep sleep) | `30 s` (`0.55%`) | `~42 mA` | `0.232 mA` |
 | **Total Operational Average** | **`90.5 min` cycle** | — | **`~0.79 mA`** |
 

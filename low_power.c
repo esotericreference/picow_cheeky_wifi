@@ -32,6 +32,11 @@
 #include "hardware/structs/xip_ctrl.h"
 #include "hardware/structs/xosc.h"
 
+#if defined(LIB_PICO_STDIO_USB) && LIB_PICO_STDIO_USB
+#include "tusb.h"
+#include "device/dcd.h"
+#endif
+
 // Target RTC counter clock = 16,384 Hz (2^14 Hz -> clkdiv_m1 = 16383).
 // Choosing a power-of-two target lets the SRAM sleep kernel compute the 24.8
 // fractional CLOCKS_CLK_RTC_DIV directly from FC0's fixed-point result using
@@ -77,17 +82,12 @@
 
 extern void *_sbrk(int incr);
 
-static volatile bool g_rtc_awake = false;
 static low_power_audit_t g_last_audit;
 static low_power_audit_t g_last_on_air_audit;
 
 static bool g_usb_suspended_for_sleep = false;
 static bool g_saved_usb_irq_en        = false;
 static bool g_saved_usb_pullup_en     = false;
-
-static void on_rtc_alarm_wake(void) {
-    g_rtc_awake = true;
-}
 
 void low_power_init_rtc_on_xosc(void) {
     reset_block_mask(UNUSED_PERIPHERALS_RESET_MASK);
@@ -103,8 +103,13 @@ void low_power_init_rtc_on_xosc(void) {
 }
 
 void low_power_cyw43_hard_off(void) {
-    cyw43_arch_disable_ap_mode();
-    cyw43_arch_deinit();
+    if (cyw43_arch_async_context() != NULL) {
+        if (cyw43_is_initialized(&cyw43_state) &&
+            (cyw43_state.itf_state & (1 << CYW43_ITF_AP)) != 0) {
+            cyw43_arch_disable_ap_mode();
+        }
+        cyw43_arch_deinit();
+    }
 
     // Drive WL_REG_ON (GP23) and gSPI pins (GP24 DATA/IRQ, GP25 CS, GP29 CLK)
     // low with pulls disabled:
@@ -128,7 +133,7 @@ void low_power_cyw43_hard_off(void) {
 }
 
 /**
- * SRAM-resident BOOTSEL button sampler (~2 us with interrupts masked).
+ * SRAM-resident BOOTSEL button sampler (~4.2 us @ 125 MHz with interrupts masked).
  */
 static bool __no_inline_not_in_flash_func(sample_bootsel_sram)(void) {
     uint32_t irq_state = save_and_disable_interrupts();
@@ -161,7 +166,7 @@ void low_power_wait_bootsel_released(uint32_t stable_ms) {
     uint32_t quiet_ms = 0u;
     while (quiet_ms < stable_ms) {
         sleep_ms(5);
-        if (sample_bootsel_sram()) {
+        if (low_power_bootsel_pressed()) {
             quiet_ms = 0u;
         } else {
             quiet_ms += 5u;
@@ -172,9 +177,9 @@ void low_power_wait_bootsel_released(uint32_t stable_ms) {
 bool low_power_sleep_ms_or_bootsel(uint32_t duration_ms) {
     uint32_t remaining = duration_ms;
     while (remaining > 0u) {
-        if (sample_bootsel_sram()) {
+        if (low_power_bootsel_pressed()) {
             sleep_ms(15);
-            if (sample_bootsel_sram()) {
+            if (low_power_bootsel_pressed()) {
                 return true;
             }
         }
@@ -182,9 +187,9 @@ bool low_power_sleep_ms_or_bootsel(uint32_t duration_ms) {
         sleep_ms(step);
         remaining -= step;
     }
-    if (sample_bootsel_sram()) {
+    if (low_power_bootsel_pressed()) {
         sleep_ms(15);
-        if (sample_bootsel_sram()) {
+        if (low_power_bootsel_pressed()) {
             return true;
         }
     }
@@ -193,18 +198,20 @@ bool low_power_sleep_ms_or_bootsel(uint32_t duration_ms) {
 
 /**
  * SRAM-resident RTC-timed deep-sleep kernel (`XOSC` off, `PLLs` off, `0.90V`
- * core, `228 KB` memory off) that ALSO arms `QSPI_SS` (`BOOTSEL`) via
- * combinational `IO_QSPI` `LEVEL_LOW` -> `IO_IRQ_QSPI` so pressing `BOOTSEL`
- * wakes the RP2040 instantaneously from the middle of a 90-minute sleep!
+ * core, `212 KB` hard power-gated + `16 KB` XIP cache powered down = `228 KB`
+ * total) that ALSO arms `QSPI_SS` (`BOOTSEL`) via combinational `IO_QSPI`
+ * `LEVEL_LOW` -> `IO_IRQ_QSPI` so pressing `BOOTSEL` wakes the RP2040
+ * instantaneously from the middle of a 90-minute sleep!
+ *
+ * Caller must enter with interrupts masked (`PRIMASK=1`) and keep them masked
+ * until full-speed clocks, RTC alarm state, GPIO pads, and NVIC masks are restored.
  */
 static bool __no_inline_not_in_flash_func(deep_sleep_wfi_sram)(
     uint32_t mem_pd_mask,
     uintptr_t heap_break,
     low_power_audit_t *audit
 ) {
-    uint32_t irq_state = save_and_disable_interrupts();
-
-    // 1. Power down the 16 KB XIP flash cache SRAM
+    // 1. Power down the 16 KB XIP flash cache SRAM (retains state)
     uint32_t saved_xip_ctrl = xip_ctrl_hw->ctrl;
     xip_ctrl_hw->ctrl = saved_xip_ctrl | XIP_CTRL_POWER_DOWN_BITS;
 
@@ -219,7 +226,7 @@ static bool __no_inline_not_in_flash_func(deep_sleep_wfi_sram)(
     for (volatile uint32_t d = 0; d < 16u; ++d) {
     }
 
-    // 4. Drop core voltage from 1.10V down to 0.90V and wait ~2 ms at 1 MHz so
+    // 4. Drop core voltage from 1.10V down to 0.90V and wait ~5 ms at 1 MHz so
     //    Pico W's 1.1 uF DVDD capacitor discharges to steady-state 0.90V first.
     uint32_t saved_vreg = vreg_and_chip_reset_hw->vreg;
     vreg_and_chip_reset_hw->vreg =
@@ -324,31 +331,37 @@ static bool __no_inline_not_in_flash_func(deep_sleep_wfi_sram)(
     audit->heap_break    = heap_break;
 
     // 11. Sleep in SLEEPDEEP until either RTC_IRQ or BOOTSEL (QSPI_SS LOW) fires
+    io_rw_32 *const nvic_icpr = (io_rw_32 *)(PPB_BASE + M0PLUS_NVIC_ICPR_OFFSET);
     bool woke_by_button = false;
     while (!(rtc_hw->ints & RTC_INTS_RTC_BITS)) {
         if (io_qspi_hw->proc0_irq_ctrl.ints & IO_QSPI_PROC0_INTS_GPIO_QSPI_SS_LEVEL_LOW_BITS) {
             woke_by_button = true;
             break;
         }
+        // Clear any latched IO_IRQ_QSPI pending bit from a brief spike/bounce
+        // that returned high before sampling `ints`, so __wfi() genuinely sleeps.
+        *nvic_icpr = (1u << IO_IRQ_QSPI);
         __dsb();
         __isb();
         __wfi();
     }
 
     // 12. Disarm QSPI_SS IRQ, re-enable normal QSPI_SS output driver, and clear
-    //     any pending IO_IRQ_QSPI bit in NVIC before interrupts are unmasked.
+    //     any pending IO_IRQ_QSPI bit in NVIC.
     io_qspi_hw->proc0_irq_ctrl.inte &= ~IO_QSPI_PROC0_INTE_GPIO_QSPI_SS_LEVEL_LOW_BITS;
     io_qspi_hw->io[QSPI_SS_IO_IDX].ctrl = saved_ss_ctrl;
-    *((io_rw_32 *)(PPB_BASE + M0PLUS_NVIC_ICPR_OFFSET)) = (1u << IO_IRQ_QSPI);
+    *nvic_icpr = (1u << IO_IRQ_QSPI);
 
-    // 13. Disengage SLEEPDEEP, restore sleep clock masks, and un-divide ROSC/32
+    // 13. Disengage SLEEPDEEP, pause clk_rtc before raising VREG / ROSC speed,
+    //     restore sleep clock masks, and un-divide clk_sys/clk_ref.
     scb_hw->scr &= ~M0PLUS_SCR_SLEEPDEEP_BITS;
+    clocks_hw->clk[clk_rtc].ctrl &= ~CLOCKS_CLK_RTC_CTRL_ENABLE_BITS;
     clocks_hw->sleep_en0 = saved_sleep_en0;
     clocks_hw->sleep_en1 = saved_sleep_en1;
     clocks_hw->clk[clk_sys].div = 1u << CLOCKS_CLK_SYS_DIV_INT_LSB;
     clocks_hw->clk[clk_ref].div = 1u << CLOCKS_CLK_REF_DIV_INT_LSB;
 
-    // 14. Restore VREG to 1.10V, wait ~1.5 ms + VREG_ROK, then restore BOD
+    // 14. Restore VREG to 1.10V, wait ~3-6.5 ms + VREG_ROK, then restore BOD
     vreg_and_chip_reset_hw->vreg = saved_vreg;
     for (volatile uint32_t d = 0; d < 900u; ++d) {
     }
@@ -369,7 +382,7 @@ static bool __no_inline_not_in_flash_func(deep_sleep_wfi_sram)(
     }
     rosc_hw->div = ROSC_DIV_VALUE_PASS + 16u;
 
-    // 16. Power back up SRAM1..4 + ROM and 16 KB XIP cache before unmasking IRQs
+    // 16. Power back up SRAM1..4 + ROM and 16 KB XIP cache before returning to flash
     syscfg_hw->mempowerdown = 0u;
     xip_ctrl_hw->ctrl = saved_xip_ctrl & ~(XIP_CTRL_POWER_DOWN_BITS | XIP_CTRL_EN_BITS);
     for (volatile uint32_t d = 0; d < 16u; ++d) {
@@ -378,22 +391,23 @@ static bool __no_inline_not_in_flash_func(deep_sleep_wfi_sram)(
     __dsb();
     __isb();
 
-    restore_interrupts(irq_state);
     return woke_by_button;
 }
 
 /**
  * SRAM-resident true zero-clock DORMANT kernel (`PLLs` off, `XOSC` off, AND
- * `ROSC` paused at 0 Hz, `0.90V` core, `228 KB` memory off). Wakes exclusively
- * when `BOOTSEL` pulls `QSPI_SS` low (`IO_QSPI_DORMANT_WAKE`).
+ * `ROSC` paused at 0 Hz, `0.90V` core, `212 KB` hard power-gated + `16 KB` XIP
+ * cache powered down = `228 KB` total). Wakes exclusively when `BOOTSEL` pulls
+ * `QSPI_SS` low (`IO_QSPI_DORMANT_WAKE`).
+ *
+ * Caller must enter with interrupts masked (`PRIMASK=1`) and keep them masked
+ * until full-speed clocks, GPIO pads, and NVIC masks are restored.
  */
 static void __no_inline_not_in_flash_func(dormant_until_bootsel_sram)(
     uint32_t mem_pd_mask,
     uintptr_t heap_break,
     low_power_audit_t *audit
 ) {
-    uint32_t irq_state = save_and_disable_interrupts();
-
     uint32_t saved_xip_ctrl = xip_ctrl_hw->ctrl;
     xip_ctrl_hw->ctrl = saved_xip_ctrl | XIP_CTRL_POWER_DOWN_BITS;
     syscfg_hw->mempowerdown = mem_pd_mask;
@@ -409,7 +423,9 @@ static void __no_inline_not_in_flash_func(dormant_until_bootsel_sram)(
     vreg_and_chip_reset_hw->vreg =
         (saved_vreg & ~VREG_AND_CHIP_RESET_VREG_VSEL_BITS) |
         ((uint32_t)VREG_VOLTAGE_0_90 << VREG_AND_CHIP_RESET_VREG_VSEL_LSB);
-    for (volatile uint32_t d = 0; d < 250u; ++d) {
+    for (volatile uint32_t d = 0; d < 500u; ++d) {
+    }
+    while (!(vreg_and_chip_reset_hw->vreg & VREG_AND_CHIP_RESET_VREG_ROK_BITS)) {
     }
 
     // Stop clk_rtc, hand clk_ref from XOSC to ROSC, and power down 12 MHz XOSC
@@ -508,8 +524,6 @@ static void __no_inline_not_in_flash_func(dormant_until_bootsel_sram)(
     xip_ctrl_hw->ctrl = saved_xip_ctrl & ~XIP_CTRL_POWER_DOWN_BITS;
     __dsb();
     __isb();
-
-    restore_interrupts(irq_state);
 }
 
 static void enter_low_power_clocks(void) {
@@ -616,6 +630,17 @@ static void suspend_usb_for_sleep(void) {
             hw_clear_bits(&usb_hw->sie_ctrl, USB_SIE_CTRL_PULLUP_EN_BITS);
         }
         hw_set_bits(&usb_hw->sie_ctrl, USB_SIE_CTRL_TRANSCEIVER_PD_BITS);
+
+#if defined(LIB_PICO_STDIO_USB) && LIB_PICO_STDIO_USB
+        // Clear TinyUSB's mounted / CDC DTR line_state before sleeping so
+        // stdio_usb_connected() does not return stale `true` on wake prior to
+        // the USB host's BUS_RESET and fresh CDC enumeration.
+        if (tud_inited()) {
+            dcd_event_bus_signal(0, DCD_EVENT_UNPLUGGED, false);
+            stdio_flush();
+        }
+#endif
+
         g_usb_suspended_for_sleep = true;
     }
 }
@@ -673,17 +698,25 @@ static bool sleep_rtc_chunk_seconds(uint32_t chunk_sec) {
         .sec   = (int8_t)(chunk_sec % 60u),
     };
 
-    g_rtc_awake = false;
-    rtc_set_alarm(&alarm_dt, on_rtc_alarm_wake);
+    rtc_set_alarm(&alarm_dt, NULL);
 
     bool cyw43_stays_on =
         (sio_hw->gpio_out & (1u << CYW43_DEFAULT_PIN_WL_REG_ON)) != 0u;
     low_power_audit_t *target_audit =
         cyw43_stays_on ? &g_last_on_air_audit : &g_last_audit;
 
+    uintptr_t heap_break = 0u;
+    uint32_t mem_pd_mask = compute_mem_pd_mask(&heap_break);
+
+    // Mask interrupts across the entire pad/clock teardown -> SRAM sleep ->
+    // full-speed clock/RTC/pad/NVIC restoration sequence so wake ISRs never
+    // preempt at 12 MHz with TICK_WATCHDOG stopped or GPIO pads isolated.
+    uint32_t irq_state = save_and_disable_interrupts();
+
     // Enable ONLY RTC_IRQ + IO_IRQ_QSPI (for BOOTSEL wake) in NVIC during sleep
     io_rw_32 *const nvic_iser = (io_rw_32 *)(PPB_BASE + M0PLUS_NVIC_ISER_OFFSET);
     io_rw_32 *const nvic_icer = (io_rw_32 *)(PPB_BASE + M0PLUS_NVIC_ICER_OFFSET);
+    io_rw_32 *const nvic_icpr = (io_rw_32 *)(PPB_BASE + M0PLUS_NVIC_ICPR_OFFSET);
     uint32_t saved_nvic_iser  = *nvic_iser;
     const uint32_t wake_irqs  = (1u << RTC_IRQ) | (1u << IO_IRQ_QSPI);
     *nvic_icer = saved_nvic_iser & ~wake_irqs;
@@ -699,22 +732,22 @@ static bool sleep_rtc_chunk_seconds(uint32_t chunk_sec) {
         hw_clear_bits(&pads_bank0_hw->io[pin], clear_mask);
     }
 
-    uintptr_t heap_break = 0u;
-    uint32_t mem_pd_mask = compute_mem_pd_mask(&heap_break);
-
     enter_low_power_clocks();
     bool woke_by_button = deep_sleep_wfi_sram(mem_pd_mask, heap_break, target_audit);
     restore_full_speed_clocks();
 
-    if (woke_by_button) {
-        rtc_disable_alarm();
-    }
+    // Cleanly disarm the RTC alarm while clk_rtc is back on 16,384 Hz XOSC and
+    // clear any latched RTC_IRQ / IO_IRQ_QSPI pending bits before unmasking.
+    rtc_disable_alarm();
+    *nvic_icpr = wake_irqs;
 
     for (uint pin = 0; pin < 30u; ++pin) {
         pads_bank0_hw->io[pin] = saved_pads[pin];
     }
-    *nvic_icer = (1u << IO_IRQ_QSPI) & ~saved_nvic_iser;
+    *nvic_icer = wake_irqs & ~saved_nvic_iser;
     *nvic_iser = saved_nvic_iser;
+
+    restore_interrupts(irq_state);
 
     return woke_by_button;
 }
@@ -760,6 +793,11 @@ void low_power_dormant_until_bootsel(bool reconnect_usb_on_wake) {
     low_power_audit_t *target_audit =
         cyw43_stays_on ? &g_last_on_air_audit : &g_last_audit;
 
+    uintptr_t heap_break = 0u;
+    uint32_t mem_pd_mask = compute_mem_pd_mask(&heap_break);
+
+    uint32_t irq_state = save_and_disable_interrupts();
+
     io_rw_32 *const nvic_iser = (io_rw_32 *)(PPB_BASE + M0PLUS_NVIC_ISER_OFFSET);
     io_rw_32 *const nvic_icer = (io_rw_32 *)(PPB_BASE + M0PLUS_NVIC_ICER_OFFSET);
     uint32_t saved_nvic_iser  = *nvic_iser;
@@ -775,9 +813,6 @@ void low_power_dormant_until_bootsel(bool reconnect_usb_on_wake) {
         hw_clear_bits(&pads_bank0_hw->io[pin], clear_mask);
     }
 
-    uintptr_t heap_break = 0u;
-    uint32_t mem_pd_mask = compute_mem_pd_mask(&heap_break);
-
     enter_low_power_clocks();
     dormant_until_bootsel_sram(mem_pd_mask, heap_break, target_audit);
     restore_full_speed_clocks();
@@ -787,99 +822,124 @@ void low_power_dormant_until_bootsel(bool reconnect_usb_on_wake) {
     }
     *nvic_iser = saved_nvic_iser;
 
+    restore_interrupts(irq_state);
+
     if (reconnect_usb_on_wake) {
         resume_usb_after_sleep();
     }
 }
 
+void low_power_clear_audit(void) {
+    g_last_audit.valid        = false;
+    g_last_on_air_audit.valid = false;
+}
+
+void low_power_clear_on_air_audit(void) {
+    g_last_on_air_audit.valid = false;
+}
+
 void low_power_print_last_audit(void) {
-    if (!g_last_audit.valid) {
+    if (!g_last_audit.valid && !g_last_on_air_audit.valid) {
         return;
     }
 
-    uint32_t vsel = (g_last_audit.vreg_ctrl & VREG_AND_CHIP_RESET_VREG_VSEL_BITS)
-                    >> VREG_AND_CHIP_RESET_VREG_VSEL_LSB;
-    uint32_t mv = (vsel >= 6u) ? (850u + (vsel - 6u) * 50u) : 800u;
-    uint32_t bod_vsel = (g_last_audit.bod_ctrl & VREG_AND_CHIP_RESET_BOD_VSEL_BITS)
-                        >> VREG_AND_CHIP_RESET_BOD_VSEL_LSB;
-    uint32_t bod_mv = 473u + bod_vsel * 43u;
-    uint32_t ref_div = (g_last_audit.clk_ref_div & CLOCKS_CLK_REF_DIV_INT_BITS)
-                       >> CLOCKS_CLK_REF_DIV_INT_LSB;
-    uint32_t sys_div = (g_last_audit.clk_sys_div & CLOCKS_CLK_SYS_DIV_INT_BITS)
-                       >> CLOCKS_CLK_SYS_DIV_INT_LSB;
-    uint32_t rtc_div_int = (g_last_audit.rtc_clk_div & CLOCKS_CLK_RTC_DIV_INT_BITS)
-                           >> CLOCKS_CLK_RTC_DIV_INT_LSB;
-    uint32_t rtc_div_frac = g_last_audit.rtc_clk_div & CLOCKS_CLK_RTC_DIV_FRAC_BITS;
-
-    const uint32_t wl_mask = (1u << CYW43_DEFAULT_PIN_WL_REG_ON) |
-                             (1u << CYW43_DEFAULT_PIN_WL_DATA_OUT) |
-                             (1u << CYW43_DEFAULT_PIN_WL_CS) |
-                             (1u << CYW43_DEFAULT_PIN_WL_CLOCK);
-
     printf("  --- Silicon Deep-Sleep Register Audit (captured pre-sleep) ---\n");
-    printf("    PLL_SYS  : pwr=0x%02lx cs=0x%08lx -> %s\n",
-           (unsigned long)g_last_audit.pll_sys_pwr,
-           (unsigned long)g_last_audit.pll_sys_cs,
-           (g_last_audit.pll_sys_pwr == PLL_PWR_BITS && !(g_last_audit.pll_sys_cs & PLL_CS_LOCK_BITS))
-               ? "OFF (VCO+PD+POSTDIV powered down)" : "ACTIVE");
-    printf("    PLL_USB  : pwr=0x%02lx cs=0x%08lx -> %s\n",
-           (unsigned long)g_last_audit.pll_usb_pwr,
-           (unsigned long)g_last_audit.pll_usb_cs,
-           (g_last_audit.pll_usb_pwr == PLL_PWR_BITS && !(g_last_audit.pll_usb_cs & PLL_CS_LOCK_BITS))
-               ? "OFF (VCO+PD+POSTDIV powered down)" : "ACTIVE");
-    printf("    XOSC     : status=0x%08lx      -> %s\n",
-           (unsigned long)g_last_audit.xosc_status,
-           !(g_last_audit.xosc_status & (XOSC_STATUS_ENABLED_BITS | XOSC_STATUS_STABLE_BITS))
-               ? "OFF (external 12 MHz crystal powered down!)" : "ACTIVE");
-    if (g_last_audit.was_dormant) {
-        printf("    ROSC_RTC : DORMANT (0.000 MHz)    -> ALL oscillators paused at 0 Hz (woke on BOOTSEL!)\n");
-    } else {
-        printf("    ROSC_RTC : status=0x%08lx div=0x%03lx -> LOW /32 @ 0.90V = %lu.%03lu MHz (RTC div=%lu+%lu/256 -> 16384 Hz)\n",
-               (unsigned long)g_last_audit.rosc_status,
-               (unsigned long)g_last_audit.rosc_div,
-               (unsigned long)(g_last_audit.rosc_sleep_hz / 1000000u),
-               (unsigned long)((g_last_audit.rosc_sleep_hz % 1000000u) / 1000u),
-               (unsigned long)rtc_div_int,
-               (unsigned long)rtc_div_frac);
+
+    if (g_last_audit.valid) {
+        uint32_t vsel = (g_last_audit.vreg_ctrl & VREG_AND_CHIP_RESET_VREG_VSEL_BITS)
+                        >> VREG_AND_CHIP_RESET_VREG_VSEL_LSB;
+        uint32_t mv = (vsel >= 6u) ? (850u + (vsel - 6u) * 50u) : 800u;
+        uint32_t bod_vsel = (g_last_audit.bod_ctrl & VREG_AND_CHIP_RESET_BOD_VSEL_BITS)
+                            >> VREG_AND_CHIP_RESET_BOD_VSEL_LSB;
+        uint32_t bod_mv = 473u + bod_vsel * 43u;
+        uint32_t ref_div = (g_last_audit.clk_ref_div & CLOCKS_CLK_REF_DIV_INT_BITS)
+                           >> CLOCKS_CLK_REF_DIV_INT_LSB;
+        uint32_t sys_div = (g_last_audit.clk_sys_div & CLOCKS_CLK_SYS_DIV_INT_BITS)
+                           >> CLOCKS_CLK_SYS_DIV_INT_LSB;
+        uint32_t rtc_div_int = (g_last_audit.rtc_clk_div & CLOCKS_CLK_RTC_DIV_INT_BITS)
+                               >> CLOCKS_CLK_RTC_DIV_INT_LSB;
+        uint32_t rtc_div_frac = g_last_audit.rtc_clk_div & CLOCKS_CLK_RTC_DIV_FRAC_BITS;
+
+        const uint32_t wl_mask = (1u << CYW43_DEFAULT_PIN_WL_REG_ON) |
+                                 (1u << CYW43_DEFAULT_PIN_WL_DATA_OUT) |
+                                 (1u << CYW43_DEFAULT_PIN_WL_CS) |
+                                 (1u << CYW43_DEFAULT_PIN_WL_CLOCK);
+        bool wl_oe_ok   = (g_last_audit.sio_gpio_oe & wl_mask) == wl_mask;
+        bool wl_out_low = (g_last_audit.sio_gpio_out & wl_mask) == 0u;
+        bool resets_ok  = (g_last_audit.resets_reset & UNUSED_PERIPHERALS_RESET_MASK) ==
+                          UNUSED_PERIPHERALS_RESET_MASK;
+
+        printf("    PLL_SYS  : pwr=0x%02lx cs=0x%08lx -> %s\n",
+               (unsigned long)g_last_audit.pll_sys_pwr,
+               (unsigned long)g_last_audit.pll_sys_cs,
+               (g_last_audit.pll_sys_pwr == PLL_PWR_BITS && !(g_last_audit.pll_sys_cs & PLL_CS_LOCK_BITS))
+                   ? "OFF (VCO+PD+POSTDIV powered down)" : "ACTIVE");
+        printf("    PLL_USB  : pwr=0x%02lx cs=0x%08lx -> %s\n",
+               (unsigned long)g_last_audit.pll_usb_pwr,
+               (unsigned long)g_last_audit.pll_usb_cs,
+               (g_last_audit.pll_usb_pwr == PLL_PWR_BITS && !(g_last_audit.pll_usb_cs & PLL_CS_LOCK_BITS))
+                   ? "OFF (VCO+PD+POSTDIV powered down)" : "ACTIVE");
+        printf("    XOSC     : status=0x%08lx      -> %s\n",
+               (unsigned long)g_last_audit.xosc_status,
+               !(g_last_audit.xosc_status & (XOSC_STATUS_ENABLED_BITS | XOSC_STATUS_STABLE_BITS))
+                   ? "OFF (external 12 MHz crystal powered down!)" : "ACTIVE");
+        if (g_last_audit.was_dormant) {
+            printf("    ROSC_RTC : DORMANT (0.000 MHz)    -> ALL oscillators paused at 0 Hz (woke on BOOTSEL!)\n");
+        } else {
+            printf("    ROSC_RTC : status=0x%08lx div=0x%03lx -> LOW /32 @ 0.90V = %lu.%03lu MHz (RTC div=%lu+%lu/256 -> 16384 Hz)\n",
+                   (unsigned long)g_last_audit.rosc_status,
+                   (unsigned long)g_last_audit.rosc_div,
+                   (unsigned long)(g_last_audit.rosc_sleep_hz / 1000000u),
+                   (unsigned long)((g_last_audit.rosc_sleep_hz % 1000000u) / 1000u),
+                   (unsigned long)rtc_div_int,
+                   (unsigned long)rtc_div_frac);
+        }
+        printf("    VREG/BOD : vreg=0x%04lx bod=0x%02lx   -> %lu mV core (BOD=%lu mV)\n",
+               (unsigned long)g_last_audit.vreg_ctrl,
+               (unsigned long)g_last_audit.bod_ctrl,
+               (unsigned long)mv,
+               (unsigned long)bod_mv);
+        if (!g_last_audit.was_dormant) {
+            printf("    SLEEP_EN : en0=0x%08lx en1=0x%04lx -> %s\n",
+                   (unsigned long)g_last_audit.sleep_en0,
+                   (unsigned long)g_last_audit.sleep_en1,
+                   (g_last_audit.sleep_en0 == CLOCKS_SLEEP_EN0_CLK_RTC_RTC_BITS && g_last_audit.sleep_en1 == 0u)
+                       ? "46/47 clocks GATED (CLK_RTC_RTC only)" : "PARTIAL");
+            printf("    CLK_DIV  : ref_div=%lu sys_div=%lu     -> ROSC/32 spine divided /%lu (gated in WFI)\n",
+                   (unsigned long)ref_div,
+                   (unsigned long)sys_div,
+                   (unsigned long)(ref_div * sys_div));
+        }
+        printf("    USB_PHY  : sie_ctrl=0x%08lx    -> %s\n",
+               (unsigned long)g_last_audit.usb_sie_ctrl,
+               ((g_last_audit.usb_sie_ctrl & USB_SIE_CTRL_TRANSCEIVER_PD_BITS) &&
+                !(g_last_audit.usb_sie_ctrl & USB_SIE_CTRL_PULLUP_EN_BITS))
+                   ? "OFF (3.3V PHY transceiver PD=1, D+ pullup=0)" : "ACTIVE");
+        printf("    MEM_PD   : syscfg_pd=0x%02lx         -> %s (heap_brk=0x%08lx)\n",
+               (unsigned long)g_last_audit.mempowerdown,
+               (g_last_audit.mempowerdown == FULL_BLOCKED_MEM_PD_MASK)
+                   ? "212 KB OFF (SRAM1..4 + ROM hard power-gated)" : "PARTIAL",
+               (unsigned long)g_last_audit.heap_break);
+        printf("    XIP_CACHE: ctrl=0x%02lx              -> %s\n",
+               (unsigned long)g_last_audit.xip_ctrl,
+               (g_last_audit.xip_ctrl & XIP_CTRL_POWER_DOWN_BITS)
+                   ? "OFF (16 KB XIP cache SRAM powered down)" : "ACTIVE");
+        printf("    PADS_IE  : ie_mask=0x%08lx     -> %s\n",
+               (unsigned long)g_last_audit.pads_ie_mask,
+               (g_last_audit.pads_ie_mask == 0u) ? "0/30 GPIO input buffers active" : "SOME IE ON");
+        printf("    CYW43_IO : oe_ok=%u out_low=%u      -> %s\n",
+               wl_oe_ok ? 1u : 0u,
+               wl_out_low ? 1u : 0u,
+               (wl_oe_ok && wl_out_low)
+                   ? "WL_REG_ON=0 (CYW43 off, SMPS PFM, VSYS Q1 off)"
+                   : "ACTIVE / NOT CLAMPED LOW");
+        printf("    RESETS   : reset=0x%08lx       -> %s\n",
+               (unsigned long)g_last_audit.resets_reset,
+               resets_ok
+                   ? "ADC, SPI0/1, UART0/1, I2C0/1, PWM held in reset"
+                   : "SOME UNUSED PERIPHERALS ACTIVE");
     }
-    printf("    VREG/BOD : vreg=0x%04lx bod=0x%02lx   -> %lu mV core (BOD=%lu mV)\n",
-           (unsigned long)g_last_audit.vreg_ctrl,
-           (unsigned long)g_last_audit.bod_ctrl,
-           (unsigned long)mv,
-           (unsigned long)bod_mv);
-    if (!g_last_audit.was_dormant) {
-        printf("    SLEEP_EN : en0=0x%08lx en1=0x%04lx -> %s\n",
-               (unsigned long)g_last_audit.sleep_en0,
-               (unsigned long)g_last_audit.sleep_en1,
-               (g_last_audit.sleep_en0 == CLOCKS_SLEEP_EN0_CLK_RTC_RTC_BITS && g_last_audit.sleep_en1 == 0u)
-                   ? "46/47 clocks GATED (CLK_RTC_RTC only)" : "PARTIAL");
-        printf("    CLK_DIV  : ref_div=%lu sys_div=%lu     -> ROSC/32 spine divided /%lu (gated in WFI)\n",
-               (unsigned long)ref_div,
-               (unsigned long)sys_div,
-               (unsigned long)(ref_div * sys_div));
-    }
-    printf("    USB_PHY  : sie_ctrl=0x%08lx    -> %s\n",
-           (unsigned long)g_last_audit.usb_sie_ctrl,
-           ((g_last_audit.usb_sie_ctrl & USB_SIE_CTRL_TRANSCEIVER_PD_BITS) &&
-            !(g_last_audit.usb_sie_ctrl & USB_SIE_CTRL_PULLUP_EN_BITS))
-               ? "OFF (3.3V PHY transceiver PD=1, D+ pullup=0)" : "ACTIVE");
-    printf("    MEM_PD   : syscfg_pd=0x%02lx         -> %s (heap_brk=0x%08lx)\n",
-           (unsigned long)g_last_audit.mempowerdown,
-           (g_last_audit.mempowerdown == FULL_BLOCKED_MEM_PD_MASK)
-               ? "212 KB OFF (SRAM1..4 + ROM power-gated)" : "PARTIAL",
-           (unsigned long)g_last_audit.heap_break);
-    printf("    XIP_CACHE: ctrl=0x%02lx              -> %s\n",
-           (unsigned long)g_last_audit.xip_ctrl,
-           (g_last_audit.xip_ctrl & XIP_CTRL_POWER_DOWN_BITS)
-               ? "OFF (16 KB XIP cache SRAM powered down)" : "ACTIVE");
-    printf("    PADS_IE  : ie_mask=0x%08lx     -> %s\n",
-           (unsigned long)g_last_audit.pads_ie_mask,
-           (g_last_audit.pads_ie_mask == 0u) ? "0/30 GPIO input buffers active" : "SOME IE ON");
-    printf("    CYW43_IO : oe_ok=%u out_low=%u      -> WL_REG_ON=0 (CYW43 off, SMPS PFM, VSYS Q1 off)\n",
-           ((g_last_audit.sio_gpio_oe & wl_mask) == wl_mask) ? 1u : 0u,
-           ((g_last_audit.sio_gpio_out & wl_mask) == 0u) ? 1u : 0u);
-    printf("    RESETS   : reset=0x%08lx       -> ADC, SPI0/1, UART0/1, I2C0/1, PWM held in reset\n",
-           (unsigned long)g_last_audit.resets_reset);
+
     if (g_last_on_air_audit.valid) {
         bool wl_stayed_high =
             (g_last_on_air_audit.sio_gpio_out &

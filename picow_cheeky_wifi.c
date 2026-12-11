@@ -113,9 +113,9 @@ static const uint8_t kChannels2G4[] = { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
 #define NUM_CHANNELS (sizeof(kChannels2G4) / sizeof(kChannels2G4[0]))
 
 // ============================================================================
-// Beacon-only AP stubs for pico_cyw43_arch_none (!CYW43_LWIP)
+// Beacon-only AP stubs for pico_cyw43_arch_none (!CYW43_LWIP) + BSSID hook
 // ============================================================================
-#if !CYW43_LWIP
+#if !defined(CYW43_LWIP) || !CYW43_LWIP
 void cyw43_cb_tcpip_set_link_up(cyw43_t *self, int itf) {
     (void)self;
     (void)itf;
@@ -133,6 +133,18 @@ void cyw43_cb_process_ethernet(void *cb_data, int itf, size_t len, const uint8_t
     (void)buf;
 }
 #endif
+
+// Per-wake locally administered unicast BSSID supplied to cyw43_ensure_up() via
+// linker --wrap=cyw43_hal_get_mac (avoids pico_cyw43_driver's overlapping
+// memcpy(cyw43_state.mac, cyw43_state.mac, 6) when CYW43_USE_OTP_MAC=0).
+static uint8_t g_active_bssid[6];
+
+void __wrap_cyw43_hal_get_mac(int idx, uint8_t buf[6]) {
+    (void)idx;
+    if (buf != g_active_bssid) {
+        memcpy(buf, g_active_bssid, sizeof(g_active_bssid));
+    }
+}
 
 static void generate_random_laa_bssid(uint8_t mac[6]) {
     uint32_t r0 = get_rand_32();
@@ -264,6 +276,7 @@ int main(void) {
         // Mode 4: WIFI_OFF (Radio Hard-Off + RP2040 Zero-Clock 0 Hz DORMANT)
         // ====================================================================
         if (mode == MODE_WIFI_OFF) {
+            generate_random_laa_bssid(g_active_bssid);
             if (cyw43_arch_init_with_country(CYW43_COUNTRY_USA) == 0) {
                 bool on_usb_vbus = cyw43_arch_gpio_get(CYW43_WL_GPIO_VBUS_PIN);
                 if (announce_mode) {
@@ -271,7 +284,12 @@ int main(void) {
                     announce_mode = false;
                 }
                 if (on_usb_vbus) {
-                    (void)wait_briefly_for_usb_console_or_bootsel(USB_RECONNECT_WAIT_MS);
+                    if (wait_briefly_for_usb_console_or_bootsel(USB_RECONNECT_WAIT_MS)) {
+                        low_power_cyw43_hard_off();
+                        mode = next_mode(mode);
+                        announce_mode = true;
+                        continue;
+                    }
                     printf("\n=== [Mode: %s] ===\n", mode_name(mode));
                     printf("  Shutting down CYW43439 & freezing RP2040 in 0 Hz DORMANT until BOOTSEL is pressed...\n");
                 }
@@ -281,6 +299,7 @@ int main(void) {
             }
 
             low_power_cyw43_hard_off();
+            low_power_clear_on_air_audit();
             low_power_dormant_until_bootsel(true);
 
             // Woke exclusively from BOOTSEL button press -> wrap to MODE_OPERATIONAL!
@@ -315,21 +334,24 @@ int main(void) {
         char wpa2_psk[21];
         generate_random_wpa2_psk(wpa2_psk);
 
+        // Assign a fresh locally administered BSSID before any CYW43 init /
+        // bus bring-up queries __wrap_cyw43_hal_get_mac().
+        generate_random_laa_bssid(g_active_bssid);
+
         if (cyw43_arch_init_with_country(CYW43_COUNTRY_USA) != 0) {
-            (void)wait_briefly_for_usb_console_or_bootsel(USB_RECONNECT_WAIT_MS);
-            printf("  [!] cyw43_arch_init failed; sleeping before retry...\n");
             low_power_cyw43_hard_off();
+            if (wait_briefly_for_usb_console_or_bootsel(USB_RECONNECT_WAIT_MS)) {
+                mode = next_mode(mode);
+                announce_mode = true;
+                continue;
+            }
+            printf("  [!] cyw43_arch_init failed; sleeping before retry...\n");
             if (low_power_deep_sleep_seconds(10)) {
                 mode = next_mode(mode);
                 announce_mode = true;
             }
             continue;
         }
-
-        // Assign a fresh locally administered BSSID before cyw43_ensure_up()
-        uint8_t bssid[6];
-        generate_random_laa_bssid(bssid);
-        memcpy(cyw43_state.mac, bssid, sizeof(bssid));
 
         bool on_usb_vbus = cyw43_arch_gpio_get(CYW43_WL_GPIO_VBUS_PIN);
 
@@ -358,10 +380,15 @@ int main(void) {
             low_power_print_last_audit();
             printf("  Broadcasting SSID : \"%s\" (BSSID %02X:%02X:%02X:%02X:%02X:%02X, ch %u / %lu MHz, WPA2-AES, power: VBUS)\n",
                    ssid,
-                   bssid[0], bssid[1], bssid[2], bssid[3], bssid[4], bssid[5],
+                   g_active_bssid[0], g_active_bssid[1], g_active_bssid[2],
+                   g_active_bssid[3], g_active_bssid[4], g_active_bssid[5],
                    (unsigned)channel,
                    (unsigned long)center_freq_mhz);
         }
+
+        // Reset audit flags after reporting so future wakes only display sleep
+        // or dormant snapshots that actually occurred during this cycle.
+        low_power_clear_audit();
 
         // --------------------------------------------------------------------
         // Sub-case A: MODE_ALWAYS_ON (hold single AP continuously until BOOTSEL)
@@ -388,9 +415,12 @@ int main(void) {
         // --------------------------------------------------------------------
         bool button_switched = false;
         if (on_usb_vbus) {
-            uint32_t usb_awake_sec = (BROADCAST_DURATION_SEC > USB_SERVICE_WINDOW_SEC)
-                                         ? USB_SERVICE_WINDOW_SEC
-                                         : BROADCAST_DURATION_SEC;
+            // RTC deep-sleep chunks require >= 2 s; if < 2 s would remain after
+            // USB_SERVICE_WINDOW_SEC, keep USB CDC awake for the full window.
+            uint32_t usb_awake_sec =
+                (BROADCAST_DURATION_SEC >= USB_SERVICE_WINDOW_SEC + 2u)
+                    ? USB_SERVICE_WINDOW_SEC
+                    : BROADCAST_DURATION_SEC;
             uint32_t rp2040_on_air_sleep_sec = BROADCAST_DURATION_SEC - usb_awake_sec;
 
             printf("  On-air window     : %u s total (%lu s USB service window + %lu s RP2040 XOSC-off 0.90V deep sleep)\n",
